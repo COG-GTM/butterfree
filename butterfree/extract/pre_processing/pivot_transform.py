@@ -1,11 +1,66 @@
 """Pivot Transform for dataframes."""
 
+import warnings
 from typing import Callable, List, Optional, Union
 
 from pyspark.sql import DataFrame, functions
 from pyspark.sql.types import DataType
 
 from butterfree.extract.pre_processing import forward_fill
+
+ON_UNEXPECTED_VALUES = ["warn", "raise", "ignore"]
+
+
+def _check_declared_values(
+    dataframe: DataFrame,
+    pivot_column: str,
+    values: List[Union[bool, float, int, str]],
+    on_unexpected_values: str,
+) -> None:
+    """Validate the declared pivot values and report mismatches with the data.
+
+    Declared values without rows are expected on incremental loads, so they only
+    raise a warning. Values found in the data that were not declared would be
+    silently dropped by Spark, so they are reported according to
+    on_unexpected_values.
+    """
+    if on_unexpected_values not in ON_UNEXPECTED_VALUES:
+        raise ValueError(
+            f"on_unexpected_values must be one of {ON_UNEXPECTED_VALUES}, "
+            f"got {on_unexpected_values!r}."
+        )
+    if not values or None in values or len(set(values)) != len(values):
+        raise ValueError(
+            "values must be a non-empty list of unique, non-null pivot categories."
+        )
+    if on_unexpected_values == "ignore":
+        return
+
+    # compare as Spark strings, the same representation used for column names
+    declared = {str(v).lower() if isinstance(v, bool) else str(v) for v in values}
+    observed = {
+        str(row[0])
+        for row in dataframe.select(functions.col(pivot_column).cast("string"))
+        .distinct()
+        .collect()
+    }
+
+    missing = sorted(declared - observed)
+    if missing:
+        warnings.warn(
+            f"Declared pivot values {missing} have no rows for column "
+            f"'{pivot_column}' in this dataframe: their columns will be null."
+        )
+
+    unexpected = sorted(observed - declared)
+    if unexpected:
+        message = (
+            f"Column '{pivot_column}' has values {unexpected} that are not in the "
+            f"declared pivot values {sorted(declared)}: they are not pivoted."
+        )
+        if on_unexpected_values == "raise":
+            raise ValueError(message)
+        warnings.warn(message)
 
 
 def pivot(
@@ -17,6 +72,8 @@ def pivot(
     mock_value: Optional[Union[float, str]] = None,
     mock_type: Optional[Union[DataType, str]] = None,
     with_forward_fill: bool = False,
+    values: Optional[List[Union[bool, float, int, str]]] = None,
+    on_unexpected_values: str = "warn",
 ) -> DataFrame:
     """Defines a pivot transformation.
 
@@ -33,6 +90,14 @@ def pivot(
         mock_type: mock_value data type (compatible with spark).
         with_forward_fill: applies a forward fill to null values after the pivot
             operation.
+        values: categories of pivot_column to be pivoted. When declared, the
+            result always has exactly one column for each value, in this order,
+            even if a category has no rows in the dataframe (the column is null).
+            When omitted, the columns are inferred from the data, so they can
+            change from one execution to another.
+        on_unexpected_values: what to do when the dataframe has categories that
+            were not declared in values, since they are not pivoted: "warn"
+            (default), "raise" a ValueError or "ignore". Only used with values.
 
     Example:
 
@@ -122,7 +187,34 @@ def pivot(
         data type and fill all "true nulls" with the mock_value. After pivot and forward
         fill are applied, all new pivoted columns will then return to the original type
         with all mock values replaced by null.
+
+        The columns above are inferred from the categories found in the dataframe.
+        On incremental loads a category may have no rows in the time window, and
+        a feature set expecting its column would break. To keep a stable schema,
+        declare the expected categories:
+
+        >>> pivoted = pivot(
+        ...     dataframe.filter("ts >= 5"),
+        ...     ["id", "ts"],
+        ...     "amenity",
+        ...     "has",
+        ...     functions.first,
+        ...     values=["balcony", "fridge", "oven", "pool"],
+        ...)
+        >>> pivoted.orderBy("ts", "id").show()
+        +---+---+-------+------+----+----+
+        | id| ts|balcony|fridge|oven|pool|
+        +---+---+-------+------+----+----+
+        |  1|  5|   true|  null|null|null|
+        +---+---+-------+------+----+----+
+
+        A warning lists the declared values without rows ("fridge", "oven" and
+        "pool" here). Categories found in the dataframe that were not declared are
+        not pivoted, and are reported according to on_unexpected_values.
     """
+    if values is not None:
+        _check_declared_values(dataframe, pivot_column, values, on_unexpected_values)
+
     agg_column_type = None
 
     if mock_value is not None:
@@ -138,7 +230,7 @@ def pivot(
 
     pivoted = (
         dataframe.groupBy(*group_by_columns)
-        .pivot(pivot_column)
+        .pivot(pivot_column, values)
         .agg(aggregation(agg_column))
     )
 

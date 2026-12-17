@@ -54,3 +54,24 @@ source = Source(
 ```
 
 It's important to state that we have some pre-processing methods as well, such as filter and pivot. Feel free to check them [here](https://github.com/quintoandar/butterfree/tree/master/butterfree/extract/pre_processing).
+
+### Pivot on incremental loads
+
+By default, ```pivot``` infers its output columns from the categories found in the data. On an incremental load, a category may have no rows in the time window, its column is not created, and a feature set that expects it will break. Declare the expected categories with ```values``` to keep a stable schema:
+
+```python
+from pyspark.sql import functions
+
+from butterfree.extract.pre_processing import pivot
+
+reader.with_(
+    pivot,
+    group_by_columns=["id", "ts"],
+    pivot_column="amenity",
+    agg_column="has",
+    aggregation=functions.first,
+    values=["balcony", "fridge", "oven", "pool"],
+)
+```
+
+With ```values```, the result always has one column for each declared category, and a category without rows is a null column. To avoid hiding errors, a warning lists the declared categories without rows, and categories found in the data that were not declared are reported according to ```on_unexpected_values```: ```"warn"``` (default), ```"raise"``` or ```"ignore"```.
