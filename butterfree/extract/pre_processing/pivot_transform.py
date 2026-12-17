@@ -134,9 +134,9 @@ def pivot(
             operation.
         values: categories of pivot_column to be pivoted. When declared, the
             result always has exactly one column for each value, in this order,
-            even if a category has no rows in the dataframe. Such a column holds
-            the aggregation over no rows: null for most aggregations, but an
-            empty array for collect_list, for example.
+            even if a category has no rows in the dataframe. Such a column is
+            empty: null for most aggregations, count included, but an empty
+            array for collect_list.
             When omitted, the columns are inferred from the data, so they can
             change from one execution to another.
         on_unexpected_values: what to do when the dataframe has categories that
