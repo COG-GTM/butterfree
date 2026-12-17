@@ -74,4 +74,4 @@ reader.with_(
 )
 ```
 
-With ```values```, the result always has one column for each declared category, and a category without rows gets the result of the aggregation over no rows (null for most aggregations, an empty array for ```collect_list```). To avoid hiding errors, a warning lists the declared categories without rows, and categories found in the data that were not declared are reported according to ```on_unexpected_values```: ```"warn"``` (default), ```"raise"``` or ```"ignore"```.
+With ```values```, the result always has one column for each declared category, and a category without rows gets the result of the aggregation over no rows (null for most aggregations, an empty array for ```collect_list```). To avoid hiding errors, a warning lists the declared categories without rows, and categories found in the data that were not declared are reported according to ```on_unexpected_values```: ```"warn"``` (default), ```"raise"``` or ```"ignore"```. With ```"ignore"``` the data is not checked at all, so neither kind of mismatch is reported.
