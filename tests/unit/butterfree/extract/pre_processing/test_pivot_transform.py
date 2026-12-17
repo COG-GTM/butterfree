@@ -2,7 +2,7 @@ import warnings
 from unittest.mock import Mock
 
 import pytest
-from pyspark.sql.functions import first
+from pyspark.sql.functions import first, lit
 
 from butterfree.extract.pre_processing import pivot
 from butterfree.extract.readers import FileReader
@@ -170,7 +170,7 @@ class TestPivotTransform:
         )
 
     def test_pivot_undeclared_value_warns_by_default(self, input_df, pivot_df):
-        with pytest.warns(UserWarning, match=r"\['4'\] that are not in the declared"):
+        with pytest.warns(UserWarning, match=r"not pivoted .*: \['4'\]"):
             result_df = pivot(
                 dataframe=input_df,
                 group_by_columns=["id", "ts"],
@@ -187,7 +187,7 @@ class TestPivotTransform:
         )
 
     def test_pivot_undeclared_value_raises(self, input_df):
-        with pytest.raises(ValueError, match=r"\['4'\] that are not in the declared"):
+        with pytest.raises(ValueError, match=r"not pivoted .*: \['4'\]"):
             _ = pivot(
                 dataframe=input_df,
                 group_by_columns=["id", "ts"],
@@ -235,3 +235,83 @@ class TestPivotTransform:
         # assert no Spark job was started
         dataframe.assert_not_called()
         assert dataframe.method_calls == []
+
+    @pytest.mark.parametrize("values", [["1", "01"], [1, "1"], [1, "not a number"]])
+    def test_pivot_declared_values_invalid_for_column(self, input_df, values):
+        # pivot_column is numeric: the values are duplicated or null after the
+        # cast made by Spark
+        with pytest.raises(ValueError, match="not unique, valid categories"):
+            _ = pivot(
+                dataframe=input_df,
+                group_by_columns=["id", "ts"],
+                pivot_column="pivot_column",
+                agg_column="has_feature",
+                aggregation=first,
+                values=values,
+                on_unexpected_values="ignore",
+            )
+
+    def test_pivot_declared_value_named_as_group_by_column(self, input_df):
+        with pytest.raises(ValueError, match="same name as group_by_columns"):
+            _ = pivot(
+                dataframe=input_df.withColumn("category", lit("a")),
+                group_by_columns=["id", "ts"],
+                pivot_column="category",
+                agg_column="has_feature",
+                aggregation=first,
+                values=["a", "id"],
+                on_unexpected_values="ignore",
+            )
+
+    def test_pivot_declared_values_compared_as_spark_values(self, spark_session):
+        input_df = spark_session.createDataFrame(
+            [(1, 1e-7, 10), (1, 2.0, 20), (1, None, 30)],
+            "id long, category double, value long",
+        )
+
+        with pytest.raises(ValueError, match=r"not pivoted .*: \[None\]"):
+            _ = pivot(
+                dataframe=input_df,
+                group_by_columns=["id"],
+                pivot_column="category",
+                agg_column="value",
+                aggregation=first,
+                values=[1e-7, 2],
+                on_unexpected_values="raise",
+            )
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            result_df = pivot(
+                dataframe=input_df.dropna(),
+                group_by_columns=["id"],
+                pivot_column="category",
+                agg_column="value",
+                aggregation=first,
+                values=[1e-7, 2],
+                on_unexpected_values="raise",
+            )
+
+        # assert
+        assert [tuple(row) for row in result_df.collect()] == [(1, 10, 20)]
+
+    def test_pivot_reports_bounded_undeclared_values(self, spark_session):
+        input_df = spark_session.range(100).selectExpr(
+            "1 as id", "cast(id as string) as category", "id as value"
+        )
+
+        with pytest.warns(UserWarning, match="not pivoted") as record:
+            _ = pivot(
+                dataframe=input_df,
+                group_by_columns=["id"],
+                pivot_column="category",
+                agg_column="value",
+                aggregation=first,
+                values=["0", "1", "absent"],
+            )
+
+        # assert
+        messages = [str(w.message) for w in record if w.category is UserWarning]
+        assert len(messages) == 2
+        assert "['absent'] have no rows" in messages[0]
+        assert len(messages[1].split(": ")[-1].split(", ")) == 10

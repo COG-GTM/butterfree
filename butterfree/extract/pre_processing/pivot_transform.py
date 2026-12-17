@@ -11,8 +11,12 @@ from butterfree.extract.pre_processing import forward_fill
 ON_UNEXPECTED_VALUES = ["warn", "raise", "ignore"]
 
 
+MAX_REPORTED_VALUES = 10
+
+
 def _check_declared_values(
     dataframe: DataFrame,
+    group_by_columns: List[str],
     pivot_column: str,
     values: List[Union[bool, float, int, str]],
     on_unexpected_values: str,
@@ -33,30 +37,62 @@ def _check_declared_values(
         raise ValueError(
             "values must be a non-empty list of unique, non-null pivot categories."
         )
+
+    # Spark casts the values to the pivot column type and names the columns with
+    # their string representation, so the same conversion is used to compare.
+    pivot_type = dataframe.schema[pivot_column].dataType
+    declared = list(
+        dataframe.sparkSession.range(1)
+        .select(
+            *[
+                functions.lit(v).cast(pivot_type).cast("string").alias(str(i))
+                for i, v in enumerate(values)
+            ]
+        )
+        .first()
+    )
+    if None in declared or len(set(declared)) != len(declared):
+        raise ValueError(
+            f"values {values} are not unique, valid categories when cast to the "
+            f"type of column '{pivot_column}' ({pivot_type.simpleString()}): "
+            f"{declared}."
+        )
+    conflicts = sorted(set(declared) & set(group_by_columns))
+    if conflicts:
+        raise ValueError(
+            f"values {conflicts} would create columns with the same name as "
+            "group_by_columns."
+        )
     if on_unexpected_values == "ignore":
         return
 
-    # compare as Spark strings, the same representation used for column names
-    declared = {str(v).lower() if isinstance(v, bool) else str(v) for v in values}
-    observed = {
-        str(row[0])
-        for row in dataframe.select(functions.col(pivot_column).cast("string"))
+    # declared categories are sorted first, so the collected rows are bounded
+    category = functions.col(pivot_column).cast("string")
+    is_declared = functions.coalesce(category.isin(declared), functions.lit(False))
+    rows = (
+        dataframe.select(category.alias("category"), is_declared.alias("declared"))
         .distinct()
+        .orderBy(functions.desc("declared"))
+        .limit(len(declared) + MAX_REPORTED_VALUES)
         .collect()
-    }
+    )
 
-    missing = sorted(declared - observed)
+    observed = {row["category"] for row in rows if row["declared"]}
+    missing = [v for v in declared if v not in observed]
     if missing:
         warnings.warn(
             f"Declared pivot values {missing} have no rows for column "
-            f"'{pivot_column}' in this dataframe: their columns will be null."
+            f"'{pivot_column}' in this dataframe: their columns will be empty."
         )
 
-    unexpected = sorted(observed - declared)
+    unexpected = sorted(
+        (row["category"] for row in rows if not row["declared"]), key=str
+    )[:MAX_REPORTED_VALUES]
     if unexpected:
         message = (
-            f"Column '{pivot_column}' has values {unexpected} that are not in the "
-            f"declared pivot values {sorted(declared)}: they are not pivoted."
+            f"Column '{pivot_column}' has values that are not in the declared "
+            f"pivot values {declared} and are not pivoted (showing up to "
+            f"{MAX_REPORTED_VALUES}): {unexpected}."
         )
         if on_unexpected_values == "raise":
             raise ValueError(message)
@@ -92,7 +128,9 @@ def pivot(
             operation.
         values: categories of pivot_column to be pivoted. When declared, the
             result always has exactly one column for each value, in this order,
-            even if a category has no rows in the dataframe (the column is null).
+            even if a category has no rows in the dataframe. Such a column holds
+            the aggregation over no rows: null for most aggregations, but an
+            empty array for collect_list, for example.
             When omitted, the columns are inferred from the data, so they can
             change from one execution to another.
         on_unexpected_values: what to do when the dataframe has categories that
@@ -213,7 +251,9 @@ def pivot(
         not pivoted, and are reported according to on_unexpected_values.
     """
     if values is not None:
-        _check_declared_values(dataframe, pivot_column, values, on_unexpected_values)
+        _check_declared_values(
+            dataframe, group_by_columns, pivot_column, values, on_unexpected_values
+        )
 
     agg_column_type = None
 
