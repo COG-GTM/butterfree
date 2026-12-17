@@ -216,7 +216,7 @@ class TestPivotTransform:
 
     @pytest.mark.parametrize(
         "values, on_unexpected_values",
-        [([], "warn"), ([1, 1], "warn"), ([1, None], "warn"), ([1, 2], "drop")],
+        [([], "warn"), ([1, None], "warn"), ([1, 2], "drop")],
     )
     def test_pivot_invalid_declared_values(self, values, on_unexpected_values):
         dataframe = Mock()
@@ -236,11 +236,13 @@ class TestPivotTransform:
         dataframe.assert_not_called()
         assert dataframe.method_calls == []
 
-    @pytest.mark.parametrize("values", [["1", "01"], [1, "1"], [1, "not a number"]])
+    @pytest.mark.parametrize(
+        "values", [[1, 1], ["1", "01"], [1, "1"], [1, 1.0], [1, "not a number"]]
+    )
     def test_pivot_declared_values_invalid_for_column(self, input_df, values):
         # pivot_column is numeric: the values are duplicated or null after the
         # cast made by Spark
-        with pytest.raises(ValueError, match="not unique, valid categories"):
+        with pytest.raises(ValueError, match="must be unique, valid categories"):
             _ = pivot(
                 dataframe=input_df,
                 group_by_columns=["id", "ts"],
@@ -252,7 +254,7 @@ class TestPivotTransform:
             )
 
     def test_pivot_declared_value_named_as_group_by_column(self, input_df):
-        with pytest.raises(ValueError, match="same name as group_by_columns"):
+        with pytest.raises(ValueError, match=r"duplicated columns \['id'\]"):
             _ = pivot(
                 dataframe=input_df.withColumn("category", lit("a")),
                 group_by_columns=["id", "ts"],
@@ -265,7 +267,7 @@ class TestPivotTransform:
 
     def test_pivot_declared_values_compared_as_spark_values(self, spark_session):
         input_df = spark_session.createDataFrame(
-            [(1, 1e-7, 10), (1, 2.0, 20), (1, None, 30)],
+            [(1, 1e-7, 10), (1, 2.0, 20), (1, -0.0, 40), (1, None, 30)],
             "id long, category double, value long",
         )
 
@@ -276,7 +278,7 @@ class TestPivotTransform:
                 pivot_column="category",
                 agg_column="value",
                 aggregation=first,
-                values=[1e-7, 2],
+                values=[1e-7, 2, 0.0],
                 on_unexpected_values="raise",
             )
 
@@ -288,12 +290,59 @@ class TestPivotTransform:
                 pivot_column="category",
                 agg_column="value",
                 aggregation=first,
-                values=[1e-7, 2],
+                values=[1e-7, 2, 0.0],
                 on_unexpected_values="raise",
             )
 
         # assert
-        assert [tuple(row) for row in result_df.collect()] == [(1, 10, 20)]
+        assert result_df.columns == ["id", "1.0E-7", "2", "0.0"]
+        assert [tuple(row) for row in result_df.collect()] == [(1, 10, 20, 40)]
+
+    def test_pivot_declared_values_as_spark_resolves_them(self, spark_session):
+        # values equal in Python are distinct categories of a string column, and
+        # the pivot column is resolved by Spark (case insensitive)
+        input_df = spark_session.createDataFrame(
+            [(1, "1", 10), (1, "true", 20), (1, "1.0", 30)],
+            "id long, category string, value long",
+        )
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            result_df = pivot(
+                dataframe=input_df,
+                group_by_columns=["id"],
+                pivot_column="Category",
+                agg_column="value",
+                aggregation=first,
+                values=[True, 1, 1.0],
+                on_unexpected_values="raise",
+            )
+
+        # assert
+        assert result_df.columns == ["id", "true", "1", "1.0"]
+        assert [tuple(row) for row in result_df.collect()] == [(1, 20, 10, 30)]
+
+    def test_pivot_declared_values_checked_after_mock_cast(self, spark_session):
+        input_df = spark_session.createDataFrame(
+            [(1, "01"), (1, "2")], "id long, category string"
+        )
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            result_df = pivot(
+                dataframe=input_df,
+                group_by_columns=["id"],
+                pivot_column="category",
+                agg_column="category",
+                aggregation=first,
+                mock_value=-1,
+                mock_type="int",
+                values=[1, 2],
+                on_unexpected_values="raise",
+            )
+
+        # assert
+        assert [tuple(row) for row in result_df.collect()] == [(1, "1", "2")]
 
     def test_pivot_reports_bounded_undeclared_values(self, spark_session):
         input_df = spark_session.range(100).selectExpr(

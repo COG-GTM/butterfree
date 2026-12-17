@@ -33,52 +33,58 @@ def _check_declared_values(
             f"on_unexpected_values must be one of {ON_UNEXPECTED_VALUES}, "
             f"got {on_unexpected_values!r}."
         )
-    if not values or None in values or len(set(values)) != len(values):
-        raise ValueError(
-            "values must be a non-empty list of unique, non-null pivot categories."
-        )
+    if not values or None in values:
+        raise ValueError("values must be a non-empty list of non-null categories.")
 
-    # Spark casts the values to the pivot column type and names the columns with
-    # their string representation, so the same conversion is used to compare.
-    pivot_type = dataframe.schema[pivot_column].dataType
-    declared = list(
-        dataframe.sparkSession.range(1)
-        .select(
-            *[
-                functions.lit(v).cast(pivot_type).cast("string").alias(str(i))
-                for i, v in enumerate(values)
-            ]
-        )
-        .first()
+    # Spark matches rows with the values cast to the pivot column type, and names
+    # the columns with the string representation of the values as declared.
+    pivot_type = dataframe.select(pivot_column).schema[0].dataType
+    keys = [functions.lit(v).cast(pivot_type) for v in values]
+    declared = dataframe.sparkSession.range(1).select(
+        functions.array(*[functions.lit(v).cast("string") for v in values]),
+        functions.array(*[k.isNull() for k in keys]),
+        functions.size(functions.array_distinct(functions.array(*keys))),
     )
-    if None in declared or len(set(declared)) != len(declared):
+    names, null_keys, distinct_keys = declared.first()
+    if any(null_keys) or distinct_keys != len(values):
         raise ValueError(
-            f"values {values} are not unique, valid categories when cast to the "
-            f"type of column '{pivot_column}' ({pivot_type.simpleString()}): "
-            f"{declared}."
+            f"values {values} must be unique, valid categories when cast to the "
+            f"type of column '{pivot_column}' ({pivot_type.simpleString()})."
         )
-    conflicts = sorted(set(declared) & set(group_by_columns))
+    conflicts = sorted(
+        {n for n in names if names.count(n) > 1 or n in group_by_columns}
+    )
     if conflicts:
         raise ValueError(
-            f"values {conflicts} would create columns with the same name as "
-            "group_by_columns."
+            f"values would create duplicated columns {conflicts}, considering "
+            "the names of group_by_columns and of the other values."
         )
     if on_unexpected_values == "ignore":
         return
 
-    # declared categories are sorted first, so the collected rows are bounded
-    category = functions.col(pivot_column).cast("string")
-    is_declared = functions.coalesce(category.isin(declared), functions.lit(False))
+    # index of the declared value matched by each row, null when not declared
+    index = functions.coalesce(
+        *[
+            functions.when(functions.col(pivot_column) == k, i)
+            for i, k in enumerate(keys)
+        ]
+    )
+    # declared values are sorted first, so the collected rows are bounded
     rows = (
-        dataframe.select(category.alias("category"), is_declared.alias("declared"))
+        dataframe.select(
+            index.alias("index"),
+            functions.when(
+                index.isNull(), functions.col(pivot_column).cast("string")
+            ).alias("category"),
+        )
         .distinct()
-        .orderBy(functions.desc("declared"))
-        .limit(len(declared) + MAX_REPORTED_VALUES)
+        .orderBy(functions.asc_nulls_last("index"))
+        .limit(len(values) + MAX_REPORTED_VALUES)
         .collect()
     )
 
-    observed = {row["category"] for row in rows if row["declared"]}
-    missing = [v for v in declared if v not in observed]
+    observed = {row["index"] for row in rows}
+    missing = [n for i, n in enumerate(names) if i not in observed]
     if missing:
         warnings.warn(
             f"Declared pivot values {missing} have no rows for column "
@@ -86,12 +92,12 @@ def _check_declared_values(
         )
 
     unexpected = sorted(
-        (row["category"] for row in rows if not row["declared"]), key=str
+        (row["category"] for row in rows if row["index"] is None), key=str
     )[:MAX_REPORTED_VALUES]
     if unexpected:
         message = (
             f"Column '{pivot_column}' has values that are not in the declared "
-            f"pivot values {declared} and are not pivoted (showing up to "
+            f"pivot values {names} and are not pivoted (showing up to "
             f"{MAX_REPORTED_VALUES}): {unexpected}."
         )
         if on_unexpected_values == "raise":
@@ -135,7 +141,9 @@ def pivot(
             change from one execution to another.
         on_unexpected_values: what to do when the dataframe has categories that
             were not declared in values, since they are not pivoted: "warn"
-            (default), "raise" a ValueError or "ignore". Only used with values.
+            (default), "raise" a ValueError or "ignore". With "ignore" the
+            dataframe is not checked, so declared values without rows are not
+            reported either. Only used with values.
 
     Example:
 
@@ -250,11 +258,6 @@ def pivot(
         "pool" here). Categories found in the dataframe that were not declared are
         not pivoted, and are reported according to on_unexpected_values.
     """
-    if values is not None:
-        _check_declared_values(
-            dataframe, group_by_columns, pivot_column, values, on_unexpected_values
-        )
-
     agg_column_type = None
 
     if mock_value is not None:
@@ -267,6 +270,11 @@ def pivot(
         dataframe = dataframe.withColumn(
             agg_column, functions.col(agg_column).cast(mock_type)
         ).fillna({agg_column: mock_value})
+
+    if values is not None:
+        _check_declared_values(
+            dataframe, group_by_columns, pivot_column, values, on_unexpected_values
+        )
 
     pivoted = (
         dataframe.groupBy(*group_by_columns)
